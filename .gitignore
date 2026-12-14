@@ -1,0 +1,6 @@
+data/
+__pycache__/
+train_classifier.py
+occucoder/
+occucoder2/
+.DS_Store
