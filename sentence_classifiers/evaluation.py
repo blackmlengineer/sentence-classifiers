@@ -145,3 +145,60 @@ class ClassificationEvaluator:
             if new_file:
                 writer.writerow(["epoch", "steps", *results])
             writer.writerow([epoch, steps, *results.values()])
+
+
+class MultiTaskEvaluator:
+    """One ClassificationEvaluator per task of a MultiTaskSentenceClassifier.
+
+    Results are prefixed with the task name, plus `mean_primary`: the average of each
+    task's primary metric, for picking the best checkpoint.
+    """
+
+    primary_metric = "mean_primary"
+    greater_is_better = True
+
+    def __init__(self, evaluators: dict[str, ClassificationEvaluator]):
+        self.evaluators = evaluators
+        for name, evaluator in evaluators.items():
+            evaluator.name = name
+
+    def __call__(self, model, output_path: str | None = None, epoch: int = -1, steps: int = -1):
+        results = {}
+        for name, evaluator in self.evaluators.items():
+            results.update(evaluator(model.task(name), output_path, epoch, steps))
+        return self._add_mean(results)
+
+    def compute_metrics(self, model):
+        """A `compute_metrics` function for Trainer, scored on its eval_dataset."""
+
+        def compute(eval_pred):
+            logits = eval_pred.predictions
+            if isinstance(logits, tuple):
+                logits = logits[0]
+            logits = torch.as_tensor(logits).float()
+            labels = np.asarray(eval_pred.label_ids)
+            results = {}
+            for name, evaluator in self.evaluators.items():
+                view = model.task(name)
+                rows = labels[:, 0].astype(int) == model.task_names.index(name)
+                if not rows.any():
+                    raise ValueError(f"eval_dataset has no rows for task {name!r}")
+                if view.config.problem_type == "multi_label_classification":
+                    target = labels[rows, 1 : 1 + view.config.num_labels].astype(int)
+                else:
+                    target = labels[rows, 1].astype(int)
+                width = view.config.num_labels - (view.config.head in ORDINAL_HEADS)
+                scores = evaluator._score(view, logits[torch.from_numpy(rows), :width], target)
+                results.update(evaluator._finish(view.config, scores))
+            return self._add_mean(results)
+
+        return compute
+
+    def _add_mean(self, results):
+        values = []
+        for evaluator in self.evaluators.values():
+            if not evaluator.greater_is_better:
+                raise ValueError("Every task's primary_metric must be higher-is-better")
+            values.append(results[evaluator.primary_metric])
+        results["mean_primary"] = float(np.mean(values))
+        return results
